@@ -1,0 +1,12 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+
+# Env & secrets
+.env
+service-account.json
+
+# OS/editor
+.DS_Store
+.vscode/

@@ -1,0 +1,216 @@
+import re
+
+
+def clean_input_text(text):
+    if not text:
+        return ""
+    text = re.sub(r"<@[^>]+>", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text.lower()
+
+
+def is_dashboard_request(text, keywords):
+    if not text:
+        return False
+    return any(k in text for k in keywords)
+
+
+def make_time_spec_last(value, unit):
+    return {"kind": "last_n", "unit": unit, "value": value}
+
+
+def parse_user_intent(text, fallback_spec):
+    spec = {
+        "metric": "revenue",
+        "dimension": None,
+        "time": None,
+        "limit": 10,
+        "visualization": None,
+    }
+
+    try:
+        t = text or ""
+
+        if any(k in t for k in ["revenue", "sales", "gmv"]):
+            spec["metric"] = "revenue"
+        elif any(k in t for k in ["orders", "order count"]):
+            spec["metric"] = "orders"
+        elif any(k in t for k in ["users", "customers"]):
+            spec["metric"] = "users"
+        elif "avg" in t and "order" in t:
+            spec["metric"] = "avg_order_value"
+
+        if "country" in t:
+            spec["dimension"] = "country"
+        elif "city" in t:
+            spec["dimension"] = "city"
+        elif "category" in t:
+            spec["dimension"] = "category"
+        elif "product" in t:
+            spec["dimension"] = "product"
+
+        limit_match = re.search(r"(?:top|limit)\s+(\d+)", t)
+        if limit_match:
+            spec["limit"] = int(limit_match.group(1))
+
+        last_match = re.search(r"last\s+(\d+)\s+(day|days|month|months|year|years)", t)
+        if last_match:
+            value = int(last_match.group(1))
+            unit = last_match.group(2)
+            unit = unit[:-1] if unit.endswith("s") else unit
+            spec["time"] = {"kind": "last_n", "unit": unit, "value": value}
+        elif "last month" in t:
+            spec["time"] = {"kind": "last_n", "unit": "month", "value": 1}
+        elif "last year" in t:
+            spec["time"] = {"kind": "last_n", "unit": "year", "value": 1}
+        elif "yesterday" in t:
+            spec["time"] = {"kind": "yesterday"}
+        elif "today" in t:
+            spec["time"] = {"kind": "today"}
+        elif "trend" in t or "over time" in t:
+            spec["time"] = {"kind": "last_n", "unit": "month", "value": 12}
+
+    except Exception:
+        return dict(fallback_spec)
+
+    return spec
+
+
+def validate_spec(spec, fallback_spec):
+    if not isinstance(spec, dict):
+        return dict(fallback_spec)
+
+    metric = spec.get("metric")
+    if metric not in ["revenue", "orders", "users", "avg_order_value"]:
+        spec["metric"] = "revenue"
+
+    dimension = spec.get("dimension")
+    if dimension not in [None, "country", "city", "category", "product"]:
+        spec["dimension"] = None
+
+    try:
+        limit = int(spec.get("limit", 10))
+    except Exception:
+        limit = 10
+    spec["limit"] = max(1, min(limit, 100))
+
+    time_spec = spec.get("time")
+    if time_spec is not None and not isinstance(time_spec, dict):
+        spec["time"] = None
+
+    allowed_visualizations = {"line", "bar", "table", "scalar", "area"}
+    if spec.get("visualization") not in allowed_visualizations:
+        spec["visualization"] = detect_visualization(spec)
+    return spec
+
+
+def detect_visualization(spec):
+    if spec.get("time"):
+        return "line"
+    if spec.get("dimension"):
+        return "bar"
+    return "table"
+
+
+def generate_sql_from_spec(spec):
+    metric = spec.get("metric")
+    dimension = spec.get("dimension")
+    time_spec = spec.get("time")
+    limit = spec.get("limit", 10)
+
+    metric_map = {
+        "revenue": ("SUM(oi.sale_price)", "total_revenue"),
+        "orders": ("COUNT(DISTINCT o.order_id)", "total_orders"),
+        "users": ("COUNT(DISTINCT u.id)", "total_users"),
+        "avg_order_value": (
+            "SAFE_DIVIDE(SUM(oi.sale_price), COUNT(DISTINCT o.order_id))",
+            "avg_order_value",
+        ),
+    }
+
+    dimension_map = {
+        "country": ("u.country", "country"),
+        "city": ("u.city", "city"),
+        "category": ("p.category", "category"),
+        "product": ("p.name", "product"),
+    }
+
+    metric_expr, metric_alias = metric_map.get("revenue")
+    if metric in metric_map:
+        metric_expr, metric_alias = metric_map[metric]
+
+    select_parts = []
+    group_parts = []
+    order_parts = []
+    where_parts = []
+
+    if dimension in dimension_map:
+        dim_expr, dim_alias = dimension_map[dimension]
+        select_parts.append(f"{dim_expr} AS {dim_alias}")
+        group_parts.append(dim_expr)
+
+    time_bucket = None
+    if time_spec:
+        kind = time_spec.get("kind")
+        unit = time_spec.get("unit")
+        value = time_spec.get("value")
+        time_filter_only = bool(spec.get("time_filter_only"))
+
+        if kind == "last_n" and unit in ["day", "month", "year"] and value:
+            if unit == "day":
+                where_parts.append(
+                    f"o.created_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {int(value)} DAY)"
+                )
+            else:
+                where_parts.append(
+                    f"DATE(o.created_at) >= DATE_SUB(CURRENT_DATE(), INTERVAL {int(value)} {unit.upper()})"
+                )
+            if not time_filter_only:
+                if unit == "day":
+                    time_bucket = "DATE(o.created_at)"
+                elif unit == "month":
+                    time_bucket = "DATE_TRUNC(DATE(o.created_at), MONTH)"
+                else:
+                    time_bucket = "DATE_TRUNC(DATE(o.created_at), YEAR)"
+        elif kind == "today":
+            where_parts.append("DATE(o.created_at) = CURRENT_DATE()")
+            if not spec.get("time_filter_only"):
+                time_bucket = "DATE(o.created_at)"
+        elif kind == "yesterday":
+            where_parts.append("DATE(o.created_at) = DATE_SUB(CURRENT_DATE(), INTERVAL 1 DAY)")
+            if not spec.get("time_filter_only"):
+                time_bucket = "DATE(o.created_at)"
+
+    if time_bucket:
+        select_parts.append(f"{time_bucket} AS period")
+        group_parts.append(time_bucket)
+
+    select_parts.append(f"{metric_expr} AS {metric_alias}")
+
+    sql = "SELECT\n  " + ",\n  ".join(select_parts) + "\n"
+    sql += "FROM `bigquery-public-data.thelook_ecommerce.users` u\n"
+    sql += "JOIN `bigquery-public-data.thelook_ecommerce.orders` o\n"
+    sql += "  ON u.id = o.user_id\n"
+    sql += "JOIN `bigquery-public-data.thelook_ecommerce.order_items` oi\n"
+    sql += "  ON o.order_id = oi.order_id\n"
+    sql += "JOIN `bigquery-public-data.thelook_ecommerce.products` p\n"
+    sql += "  ON p.id = oi.product_id\n"
+
+    if where_parts:
+        sql += "WHERE " + " AND ".join(where_parts) + "\n"
+
+    if group_parts:
+        sql += "GROUP BY " + ", ".join(group_parts) + "\n"
+
+    if time_bucket and not dimension:
+        order_parts.append("period ASC")
+    elif time_bucket and dimension:
+        order_parts.append("period ASC")
+        order_parts.append(f"{metric_alias} DESC")
+    else:
+        order_parts.append(f"{metric_alias} DESC")
+
+    sql += "ORDER BY " + ", ".join(order_parts) + "\n"
+    sql += f"LIMIT {int(limit)}"
+
+    return sql
