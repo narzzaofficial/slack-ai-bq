@@ -9,6 +9,7 @@ from formatting import format_table, format_insight, sanitize_slack_text
 from nlp import (
     clean_input_text,
     parse_user_intent,
+    parse_user_intent_llm,
     validate_spec,
     generate_sql_from_spec,
     is_dashboard_request,
@@ -68,7 +69,7 @@ LIMIT 10
 """.strip()
 
 # ---------------------------
-# LOGGING
+# LOGGING   
 # ---------------------------
 
 def log_event(label, payload):
@@ -115,6 +116,14 @@ def build_card_title(spec):
         return f"{metric} by {dimension}{time_part}"
 
     return f"{metric}{time_part}"
+
+
+def parse_user_intent_hybrid(text, fallback_spec):
+    llm_spec = parse_user_intent_llm(text, client_ai, fallback_spec)
+    spec = llm_spec if llm_spec else parse_user_intent(text, fallback_spec)
+    if not spec or spec == fallback_spec:
+        spec = parse_user_intent(text, fallback_spec)
+    return validate_spec(spec, fallback_spec)
 
 # ---------------------------
 # OPENAI SQL
@@ -442,7 +451,7 @@ async def slack_events(request: Request):
         send_slack_message(channel, "⏳ Processing...")
 
         if is_dashboard_request(cleaned_text, DASHBOARD_KEYWORDS):
-            base_spec = validate_spec(parse_user_intent(cleaned_text, FALLBACK_SPEC), FALLBACK_SPEC)
+            base_spec = parse_user_intent_hybrid(cleaned_text, FALLBACK_SPEC)
             title, template = resolve_dashboard_template(cleaned_text, base_spec)
             log_event("DASHBOARD_TEMPLATE", title)
             send_slack_message(channel, f"⏳ Generating dashboard ({len(template)} cards)...")
@@ -461,8 +470,7 @@ async def slack_events(request: Request):
             ask_link_type(channel)
             return {"ok": True}
 
-        spec = parse_user_intent(cleaned_text, FALLBACK_SPEC)
-        spec = validate_spec(spec, FALLBACK_SPEC)
+        spec = parse_user_intent_hybrid(cleaned_text, FALLBACK_SPEC)
         log_event("PARSED_SPEC", spec)
 
         try:

@@ -1,4 +1,5 @@
 import re
+import json
 
 
 def clean_input_text(text):
@@ -33,20 +34,20 @@ def parse_user_intent(text, fallback_spec):
 
         if any(k in t for k in ["revenue", "sales", "gmv"]):
             spec["metric"] = "revenue"
-        elif any(k in t for k in ["orders", "order count"]):
+        elif "order count" in t or re.search(r"\borders?\b", t):
             spec["metric"] = "orders"
-        elif any(k in t for k in ["users", "customers"]):
+        elif re.search(r"\b(users?|customers?)\b", t):
             spec["metric"] = "users"
         elif "avg" in t and "order" in t:
             spec["metric"] = "avg_order_value"
 
-        if "country" in t:
+        if re.search(r"\bcountr(y|ies)\b", t):
             spec["dimension"] = "country"
-        elif "city" in t:
+        elif re.search(r"\bcit(y|ies)\b", t):
             spec["dimension"] = "city"
-        elif "category" in t:
+        elif re.search(r"\bcategor(y|ies)\b", t):
             spec["dimension"] = "category"
-        elif "product" in t:
+        elif re.search(r"\bproducts?\b", t):
             spec["dimension"] = "product"
 
         limit_match = re.search(r"(?:top|limit)\s+(\d+)", t)
@@ -74,6 +75,88 @@ def parse_user_intent(text, fallback_spec):
         return dict(fallback_spec)
 
     return spec
+
+
+def parse_user_intent_llm(text, client, fallback_spec):
+    if not text or client is None:
+        return dict(fallback_spec)
+
+    prompt = (
+        "Extract intent as JSON with keys: metric, dimension, time, limit, visualization, time_filter_only.\n"
+        "Allowed metrics: revenue, orders, users, avg_order_value.\n"
+        "Allowed dimensions: country, city, category, product, or null.\n"
+        "Time object format: {\"kind\": \"last_n\"|\"today\"|\"yesterday\", "
+        "\"unit\": \"day\"|\"month\"|\"year\", \"value\": number}.\n"
+        "If no time, use null.\n"
+        "Visualization: line, bar, table, scalar, or null.\n"
+        "time_filter_only: true when time is only a filter (no time bucket).\n"
+        "Return JSON only.\n\n"
+        f"Text: {text}"
+    )
+
+    def normalize_spec(data):
+        if not isinstance(data, dict):
+            return None
+        spec = dict(data)
+        metric = spec.get("metric")
+        if isinstance(metric, str):
+            spec["metric"] = metric.strip().lower()
+
+        dimension = spec.get("dimension")
+        if isinstance(dimension, str):
+            spec["dimension"] = dimension.strip().lower()
+
+        visualization = spec.get("visualization")
+        if isinstance(visualization, str):
+            spec["visualization"] = visualization.strip().lower()
+
+        time_spec = spec.get("time")
+        if isinstance(time_spec, dict):
+            kind = time_spec.get("kind")
+            unit = time_spec.get("unit")
+            value = time_spec.get("value")
+            if isinstance(kind, str):
+                time_spec["kind"] = kind.strip().lower()
+            if isinstance(unit, str):
+                time_spec["unit"] = unit.strip().lower()
+            if isinstance(value, str) and value.isdigit():
+                time_spec["value"] = int(value)
+            spec["time"] = time_spec
+
+        return spec
+
+    def extract_json(raw_text):
+        if not raw_text:
+            return None
+        cleaned = raw_text.strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```[a-zA-Z0-9]*\n", "", cleaned)
+            cleaned = re.sub(r"\n```$", "", cleaned)
+        try:
+            return json.loads(cleaned)
+        except Exception:
+            match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+            if not match:
+                return None
+            try:
+                return json.loads(match.group(0))
+            except Exception:
+                return None
+
+    try:
+        response = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0,
+        )
+        raw = response.choices[0].message.content.strip()
+        data = extract_json(raw)
+        spec = normalize_spec(data)
+        if not spec:
+            return dict(fallback_spec)
+        return spec
+    except Exception:
+        return dict(fallback_spec)
 
 
 def validate_spec(spec, fallback_spec):
